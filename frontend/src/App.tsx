@@ -1,0 +1,265 @@
+import { useEffect, useRef, useState } from "react";
+
+const API_BASE = "http://127.0.0.1:8000";
+const WS_URL = "ws://127.0.0.1:8000/ws/live";
+const MAX_RECENT_ALERTS = 8;
+
+type Zone = "quiet" | "ahead" | "close";
+
+interface Detection {
+  label: string;
+  confidence: number;
+  zone: Zone;
+  source: "obstacle" | "stairs";
+  bbox: [number, number, number, number];
+}
+
+interface StatusMessage {
+  type: "status";
+  ts: string;
+  running: boolean;
+  mode: "idle" | "walk" | "read";
+  source: "webcam" | "video_file";
+  session_id: number | null;
+  error: string | null;
+}
+
+interface FrameMessage {
+  type: "frame";
+  ts: string;
+  mode: "walk" | "read";
+  fps: number;
+  jpeg_b64: string;
+  detections: Detection[];
+}
+
+interface AlertMessage {
+  type: "alert";
+  ts: string;
+  id: number | null;
+  session_id: number | null;
+  source: "obstacle" | "stairs";
+  label: string;
+  zone: "ahead" | "close";
+  spoken_text: string;
+}
+
+type WsMessage = StatusMessage | FrameMessage | AlertMessage;
+
+export default function App() {
+  const [wsConnected, setWsConnected] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [mode, setMode] = useState<"idle" | "walk" | "read">("idle");
+  const [fps, setFps] = useState(0);
+  const [frameSrc, setFrameSrc] = useState<string | null>(null);
+  const [detections, setDetections] = useState<Detection[]>([]);
+  const [latestAlert, setLatestAlert] = useState<AlertMessage | null>(null);
+  const [recentAlerts, setRecentAlerts] = useState<AlertMessage[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const retryTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    let closed = false;
+    let socket: WebSocket | null = null;
+
+    function connect() {
+      if (closed) return;
+      socket = new WebSocket(WS_URL);
+
+      socket.onopen = () => {
+        if (closed) return;
+        setWsConnected(true);
+        setError(null);
+      };
+
+      socket.onmessage = (event) => {
+        if (closed) return;
+        try {
+          const msg = JSON.parse(event.data) as WsMessage;
+          if (msg.type === "status") {
+            setRunning(msg.running);
+            setMode(msg.mode);
+            if (!msg.running) {
+              setFrameSrc(null);
+              setDetections([]);
+              setFps(0);
+            }
+            if (msg.error) setError(msg.error);
+          } else if (msg.type === "frame") {
+            setRunning(true);
+            setMode(msg.mode);
+            setFps(msg.fps);
+            setFrameSrc(`data:image/jpeg;base64,${msg.jpeg_b64}`);
+            setDetections(msg.detections);
+          } else if (msg.type === "alert") {
+            setLatestAlert(msg);
+            setRecentAlerts((prev) =>
+              [msg, ...prev].slice(0, MAX_RECENT_ALERTS),
+            );
+          }
+        } catch {
+          setError("Received invalid message from backend.");
+        }
+      };
+
+      socket.onclose = () => {
+        if (closed) return;
+        setWsConnected(false);
+        setRunning(false);
+        retryTimer.current = window.setTimeout(connect, 2000);
+      };
+
+      socket.onerror = () => {
+        socket?.close();
+      };
+    }
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (retryTimer.current !== null) window.clearTimeout(retryTimer.current);
+      socket?.close();
+    };
+  }, []);
+
+  async function callControl(path: string, body?: object) {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE}${path}`, {
+        method: "POST",
+        headers: body ? { "Content-Type": "application/json" } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = (await res.json()) as { detail?: string };
+      if (!res.ok) {
+        throw new Error(data.detail ?? `HTTP ${res.status}`);
+      }
+      if (path === "/api/session/start") {
+        setLatestAlert(null);
+        setRecentAlerts([]);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="app">
+      <header>
+        <h1>Offline Visual Assistant — Test UI</h1>
+        <p className="note">
+          Local test view for grading and debugging only (no AI runs in the
+          browser). Dashed lines mark the central 50% walking path.
+        </p>
+      </header>
+
+      <div className="controls">
+        <button
+          type="button"
+          className="btn-start"
+          onClick={() => callControl("/api/session/start", { source: "webcam" })}
+          disabled={busy || !wsConnected || running}
+        >
+          Start Webcam
+        </button>
+        <button
+          type="button"
+          className="btn-stop"
+          onClick={() => callControl("/api/session/stop")}
+          disabled={busy || !running}
+        >
+          Stop
+        </button>
+
+        <div className="status-bar">
+          <span className={`pill ${wsConnected ? "pill-ok" : "pill-err"}`}>
+            Backend: {wsConnected ? "Connected" : "Disconnected"}
+          </span>
+          <span className={`pill ${running ? "pill-ok" : "pill-warn"}`}>
+            Mode: {mode}
+          </span>
+          <span className="pill">FPS: {fps.toFixed(1)}</span>
+          <span className="pill">Objects: {detections.length}</span>
+        </div>
+      </div>
+
+      {error && <p className="error">Error: {error}</p>}
+
+      <section
+        className={`alert-banner ${latestAlert ? `zone-${latestAlert.zone}` : ""}`}
+        aria-live="polite"
+      >
+        <span className="alert-label">Latest Spoken Alert:</span>{" "}
+        <strong>
+          {latestAlert
+            ? latestAlert.spoken_text
+            : running
+              ? "Path clear (silent)"
+              : "—"}
+        </strong>
+        {latestAlert && (
+          <span className="alert-meta">
+            {latestAlert.zone.toUpperCase()} ·{" "}
+            {new Date(latestAlert.ts).toLocaleTimeString()}
+          </span>
+        )}
+      </section>
+
+      <section className="stage">
+        {frameSrc ? (
+          <img src={frameSrc} alt="Live webcam detection preview" />
+        ) : (
+          <p className="placeholder">
+            {running
+              ? "Waiting for first camera frame..."
+              : "Click “Start Webcam” to test YOLO11n + ByteTrack + Piper TTS."}
+          </p>
+        )}
+      </section>
+
+      <div className="panels">
+        <section className="panel">
+          <h2>Live Detections</h2>
+          {detections.length === 0 ? (
+            <p className="note">
+              {running ? "No obstacles detected." : "Camera stopped."}
+            </p>
+          ) : (
+            <ul className="det-list">
+              {detections.map((d, i) => (
+                <li key={`${d.label}-${i}`}>
+                  <span className={`zone-tag zone-${d.zone}`}>{d.zone}</span>{" "}
+                  {d.label} — {(d.confidence * 100).toFixed(1)}%
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section className="panel">
+          <h2>Recent Spoken Alerts (session only)</h2>
+          {recentAlerts.length === 0 ? (
+            <p className="note">No spoken alerts yet.</p>
+          ) : (
+            <ul className="det-list">
+              {recentAlerts.map((a, i) => (
+                <li key={`${a.ts}-${i}`}>
+                  <span className={`zone-tag zone-${a.zone}`}>{a.zone}</span>{" "}
+                  “{a.spoken_text}”{" "}
+                  <span className="note">
+                    {new Date(a.ts).toLocaleTimeString()}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}

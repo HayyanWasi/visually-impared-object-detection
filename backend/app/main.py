@@ -1,0 +1,281 @@
+import asyncio
+import threading
+import time
+from contextlib import asynccontextmanager
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from app.camera import WebcamCapture
+from app.config import (
+    ALLOWED_ORIGINS,
+    CAMERA_INDEX,
+    CORRIDOR_MARGIN,
+    DEFAULT_CONF_THRESHOLD,
+    DEFAULT_FRAME_SKIP,
+    DEFAULT_IMGSZ,
+    PIPER_VOICE_PATH,
+    PREVIEW_JPEG_QUALITY,
+    PREVIEW_MAX_FPS,
+    SPEECH_ENABLED,
+    TTS_SPEED,
+    YOLO_WEIGHTS_PATH,
+    utc_now_iso,
+)
+from app.cooldown import AlertCandidate, AlertCooldown
+from app.detector import Detection, ObstacleDetector
+from app.state import AppState
+from app.tts import PiperTTSWorker
+from app.ws import ConnectionManager, encode_jpeg_b64
+from app.zones import assess_zone, phrase_for
+
+state = AppState()
+ws_manager = ConnectionManager()
+camera = WebcamCapture(index=CAMERA_INDEX)
+detector: ObstacleDetector | None = None
+tts: PiperTTSWorker | None = None
+cooldown = AlertCooldown()
+
+_loop: asyncio.AbstractEventLoop | None = None
+_worker_stop = threading.Event()
+_worker_thread: threading.Thread | None = None
+
+
+class StartSessionRequest(BaseModel):
+    source: Literal["webcam", "video_file"] = "webcam"
+    video_name: str | None = None
+    notes: str | None = None
+
+
+def _emit_ws(message: dict) -> None:
+    if _loop is not None and _loop.is_running():
+        asyncio.run_coroutine_threadsafe(ws_manager.broadcast(message), _loop)
+
+
+def _apply_zones_and_alert(
+    detections: list[Detection],
+    frame_w: int,
+    frame_h: int,
+    session_id: int | None,
+) -> None:
+    candidates: list[AlertCandidate] = []
+    for det in detections:
+        assessment = assess_zone(
+            det.bbox,
+            frame_w=frame_w,
+            frame_h=frame_h,
+            corridor_margin=CORRIDOR_MARGIN,
+        )
+        det.zone = assessment.zone
+        det.direction = assessment.direction
+        if assessment.zone in ("ahead", "close"):
+            candidates.append(
+                AlertCandidate(
+                    source=det.source,
+                    label=det.label,
+                    zone=assessment.zone,
+                    spoken_text=phrase_for(
+                        det.label, assessment.zone, assessment.direction
+                    ),
+                )
+            )
+
+    winner = cooldown.evaluate(candidates, now=time.monotonic())
+    if winner is None:
+        return
+
+    if tts is not None and SPEECH_ENABLED:
+        tts.speak(winner.spoken_text, priority=winner.priority, speed=TTS_SPEED)
+
+    _emit_ws(
+        {
+            "type": "alert",
+            "ts": utc_now_iso(),
+            "id": None,  # SQLite persistence arrives in Phase 5
+            "session_id": session_id,
+            "source": winner.source,
+            "label": winner.label,
+            "zone": winner.zone,
+            "spoken_text": winner.spoken_text,
+        }
+    )
+
+
+def _inference_loop(session_id: int | None) -> None:
+    assert detector is not None
+    last_seq = 0
+    frame_count = 0
+    detections: list[Detection] = []
+    last_preview_ts = 0.0
+    preview_interval = 1.0 / PREVIEW_MAX_FPS
+    inf_fps = 0.0
+
+    while not _worker_stop.is_set():
+        seq, frame = camera.latest()
+        if frame is None or seq == last_seq:
+            time.sleep(0.01)
+            continue
+
+        last_seq = seq
+        frame_count += 1
+        h, w = frame.shape[:2]
+
+        if frame_count % DEFAULT_FRAME_SKIP == 1 or DEFAULT_FRAME_SKIP == 1:
+            t0 = time.perf_counter()
+            detections = detector.track(
+                frame,
+                imgsz=DEFAULT_IMGSZ,
+                conf_threshold=DEFAULT_CONF_THRESHOLD,
+            )
+            dt = max(time.perf_counter() - t0, 1e-6)
+            instant_fps = 1.0 / dt
+            inf_fps = (
+                instant_fps
+                if inf_fps == 0.0
+                else (0.7 * inf_fps + 0.3 * instant_fps)
+            )
+            state.set_fps(inf_fps)
+            _apply_zones_and_alert(detections, w, h, session_id)
+
+        now = time.monotonic()
+        if now - last_preview_ts >= preview_interval:
+            last_preview_ts = now
+            annotated = detector.annotate(
+                frame, detections, corridor_margin=CORRIDOR_MARGIN
+            )
+            jpeg_b64 = encode_jpeg_b64(annotated, quality=PREVIEW_JPEG_QUALITY)
+            _emit_ws(
+                {
+                    "type": "frame",
+                    "ts": utc_now_iso(),
+                    "mode": "walk",
+                    "fps": round(inf_fps, 1),
+                    "jpeg_b64": jpeg_b64,
+                    "detections": [d.to_contract() for d in detections],
+                }
+            )
+
+
+def _stop_pipeline() -> None:
+    global _worker_thread
+    _worker_stop.set()
+    if tts is not None:
+        tts.flush()
+    if _worker_thread and _worker_thread.is_alive():
+        _worker_thread.join(timeout=3.0)
+    _worker_thread = None
+    camera.stop()
+    cooldown.reset()
+    if detector is not None:
+        detector.reset_tracker()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global detector, tts, _loop
+    _loop = asyncio.get_running_loop()
+    try:
+        detector = ObstacleDetector(YOLO_WEIGHTS_PATH)
+        state.set_model_loaded("obstacle", True)
+        state.set_error(None)
+    except Exception as exc:
+        detector = None
+        state.set_model_loaded("obstacle", False)
+        state.set_error(str(exc))
+
+    try:
+        tts = PiperTTSWorker(PIPER_VOICE_PATH, enabled=SPEECH_ENABLED)
+        state.set_model_loaded("tts", True)
+    except Exception as exc:
+        tts = None
+        state.set_model_loaded("tts", False)
+        print(f"[TTS] Disabled: {exc}")
+
+    try:
+        yield
+    finally:
+        _stop_pipeline()
+        if tts is not None:
+            tts.close()
+            tts = None
+        if state.is_running():
+            state.stop_session()
+
+
+app = FastAPI(title="Offline Visual Assistant Backend", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return state.snapshot_health()
+
+
+@app.post("/api/session/start")
+def start_session(payload: StartSessionRequest | None = None) -> dict:
+    global _worker_thread
+    req = payload or StartSessionRequest()
+    if req.source != "webcam":
+        raise HTTPException(
+            status_code=400,
+            detail="Only 'webcam' source is supported until Phase 3 (video_file)",
+        )
+    if state.is_running():
+        raise HTTPException(status_code=409, detail="Session is already running")
+    if detector is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Obstacle model not loaded from {YOLO_WEIGHTS_PATH}",
+        )
+
+    try:
+        camera.start()
+    except RuntimeError as exc:
+        state.set_error(str(exc))
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    detector.reset_tracker()
+    cooldown.reset()
+    _worker_stop.clear()
+    session_info = state.start_session(source="webcam")
+    _worker_thread = threading.Thread(
+        target=_inference_loop,
+        args=(session_info["session_id"],),
+        name="inference-worker",
+        daemon=True,
+    )
+    _worker_thread.start()
+    _emit_ws(state.snapshot_status())
+    return session_info
+
+
+@app.post("/api/session/stop")
+def stop_session() -> dict:
+    if not state.is_running():
+        raise HTTPException(status_code=409, detail="No active session to stop")
+    _stop_pipeline()
+    result = state.stop_session()
+    _emit_ws(state.snapshot_status())
+    return result
+
+
+@app.websocket("/ws/live")
+async def ws_live(websocket: WebSocket) -> None:
+    await ws_manager.connect(websocket)
+    try:
+        await websocket.send_json(state.snapshot_status())
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)

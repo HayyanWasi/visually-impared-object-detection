@@ -1,0 +1,52 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+backend/.venv/
+.venv/
+.python-version
+
+# Node / Vite / React
+frontend/node_modules/
+node_modules/
+frontend/dist/
+dist/
+*.local
+
+# Models, voices, media & local outputs (large / local only)
+backend/models/
+backend/test_videos/
+*.pt
+*.pth
+*.onnx
+*.onnx.json
+*.wav
+*.mp4
+*.avi
+*.mov
+
+# Local SQLite database
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

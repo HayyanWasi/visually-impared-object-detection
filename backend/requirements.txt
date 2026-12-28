@@ -1,0 +1,25 @@
+# Backend dependencies (Python 3.11 via uv, CPU-only laptop).
+# Install PyTorch CPU wheels first:
+#   uv pip install --python .\.venv\Scripts\python.exe --index-url https://download.pytorch.org/whl/cpu torch==2.16.0+cpu torchvision==0.29.2+cpu
+
+# Backend base (installed & verified)
+fastapi==0.169.1
+uvicorn[standard]==0.58.0
+
+# Phase 1 — Backend Core (installed & verified)
+torch==2.16.0+cpu
+torchvision==0.29.2+cpu
+opencv-python==5.1.0.95
+ultralytics==8.4.264
+lap==0.5.14
+
+# Phase 2 — Audio & Anti-Spam (installed)
+piper-tts==1.9.2
+onnxruntime==1.32.0
+
+# Phase 3 — Stairs Warning (pending):
+#   (uses ultralytics / onnxruntime with local stairs weights in backend/models/)
+# Phase 4 — On-Demand Read Mode (pending):
+#   easyocr
+# Phase 5 — Database (pending):
+#   (Python stdlib sqlite3 — no extra package required)
