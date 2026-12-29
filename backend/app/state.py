@@ -66,6 +66,14 @@ class AppState:
                 "ended_at": utc_now_iso(),
             }
 
+    def set_mode(self, mode: Mode) -> None:
+        with self._lock:
+            self._mode = mode
+
+    def get_mode(self) -> Mode:
+        with self._lock:
+            return self._mode
+
     def set_fps(self, fps: float) -> None:
         with self._lock:
             self._fps = round(max(0.0, fps), 1)
