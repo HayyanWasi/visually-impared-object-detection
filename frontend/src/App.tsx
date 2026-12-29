@@ -44,7 +44,8 @@ interface AlertMessage {
   spoken_text: string;
 }
 
-type WsMessage = StatusMessage | FrameMessage | AlertMessage;
+interface OcrMessage { type: "ocr"; status: string; extracted_text?: string; }
+type WsMessage = StatusMessage | FrameMessage | AlertMessage | OcrMessage;
 
 export default function App() {
   const [wsConnected, setWsConnected] = useState(false);
@@ -60,6 +61,8 @@ export default function App() {
   const [source, setSource] = useState<"webcam" | "video_file">("webcam");
   const [videos, setVideos] = useState<string[]>([]);
   const [videoName, setVideoName] = useState("");
+  const [ocrText, setOcrText] = useState("");
+  const [ocrStatus, setOcrStatus] = useState("");
   const retryTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -95,6 +98,9 @@ export default function App() {
             setFps(msg.fps);
             setFrameSrc(`data:image/jpeg;base64,${msg.jpeg_b64}`);
             setDetections(msg.detections);
+          } else if (msg.type === "ocr") {
+            setOcrStatus(msg.status);
+            if (msg.extracted_text) setOcrText(msg.extracted_text);
           } else if (msg.type === "alert") {
             setLatestAlert(msg);
             setRecentAlerts((prev) =>
@@ -140,10 +146,11 @@ export default function App() {
         headers: body ? { "Content-Type": "application/json" } : undefined,
         body: body ? JSON.stringify(body) : undefined,
       });
-      const data = (await res.json()) as { detail?: string };
+      const data = (await res.json()) as { detail?: string; extracted_text?: string; status?: string };
       if (!res.ok) {
         throw new Error(data.detail ?? `HTTP ${res.status}`);
       }
+      if (data.extracted_text !== undefined) { setOcrText(data.extracted_text); setOcrStatus(data.status ?? "done"); }
       if (path === "/api/session/start") {
         setLatestAlert(null);
         setRecentAlerts([]);
@@ -184,6 +191,12 @@ export default function App() {
             {videos.map(v => <option key={v} value={v}>{v}</option>)}
           </select>
         )}
+        <button type="button" onClick={() => callControl("/api/mode", { mode: mode === "read" ? "walk" : "read" })} disabled={busy || !running}>
+          {mode === "read" ? "Walk Mode" : "Read Mode"}
+        </button>
+        <button type="button" onClick={() => callControl("/api/ocr/read", { resume_walk: true })} disabled={busy || !running}>
+          Read Text
+        </button>
         <button
           type="button"
           className="btn-stop"
@@ -206,6 +219,7 @@ export default function App() {
       </div>
 
       {error && <p className="error">Error: {error}</p>}
+      {(ocrStatus || ocrText) && <p className="note">OCR {ocrStatus}: {ocrText || "No text yet"}</p>}
 
       <section
         className={`alert-banner ${latestAlert ? `zone-${latestAlert.zone}` : ""}`}

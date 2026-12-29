@@ -29,6 +29,7 @@ from app.config import (
 )
 from app.cooldown import AlertCandidate, AlertCooldown
 from app.detector import Detection, ObstacleDetector
+from app.ocr import OcrReader
 from app.stairs import StairsDetector
 from app.state import AppState
 from app.tts import PiperTTSWorker
@@ -41,11 +42,20 @@ camera = WebcamCapture(index=CAMERA_INDEX)
 detector: ObstacleDetector | None = None
 stairs_detector: StairsDetector | None = None
 tts: PiperTTSWorker | None = None
+ocr_reader = OcrReader()
 cooldown = AlertCooldown()
 
 _loop: asyncio.AbstractEventLoop | None = None
 _worker_stop = threading.Event()
 _worker_thread: threading.Thread | None = None
+
+
+class ModeRequest(BaseModel):
+    mode: Literal["walk", "read"]
+
+
+class OcrReadRequest(BaseModel):
+    resume_walk: bool = True
 
 
 class StartSessionRequest(BaseModel):
@@ -144,7 +154,8 @@ def _inference_loop(session_id: int | None) -> None:
                 else (0.7 * inf_fps + 0.3 * instant_fps)
             )
             state.set_fps(inf_fps)
-            _apply_zones_and_alert(detections, w, h, session_id)
+            if state.get_mode() == "walk":
+                _apply_zones_and_alert(detections, w, h, session_id)
 
         now = time.monotonic()
         if now - last_preview_ts >= preview_interval:
@@ -284,6 +295,58 @@ def stop_session() -> dict:
     _stop_pipeline()
     result = state.stop_session()
     _emit_ws(state.snapshot_status())
+    return result
+
+
+@app.post("/api/mode")
+def set_mode(payload: ModeRequest) -> dict:
+    if not state.is_running():
+        raise HTTPException(status_code=409, detail="Session is not running")
+    state.set_mode(payload.mode)
+    if payload.mode == "read" and tts is not None:
+        tts.flush()
+    _emit_ws(state.snapshot_status())
+    return {"mode": payload.mode, "running": True}
+
+
+@app.post("/api/ocr/read")
+def ocr_read(payload: OcrReadRequest | None = None) -> dict:
+    req = payload or OcrReadRequest()
+    if not state.is_running():
+        raise HTTPException(status_code=409, detail="Session is not running")
+    state.set_mode("read")
+    if tts is not None:
+        tts.flush()
+    _emit_ws({"type": "ocr", "ts": utc_now_iso(), "status": "capturing"})
+    frames = []
+    seen = set()
+    deadline = time.monotonic() + 2.0
+    while len(frames) < 5 and time.monotonic() < deadline:
+        seq, frame = camera.latest()
+        if frame is not None and seq not in seen:
+            seen.add(seq); frames.append(frame)
+        time.sleep(0.05)
+    if not frames:
+        raise HTTPException(status_code=503, detail="No camera frame available")
+    _emit_ws({"type": "ocr", "ts": utc_now_iso(), "status": "processing"})
+    started = time.perf_counter()
+    try:
+        text = ocr_reader.read_frames(frames)
+    except Exception as exc:
+        _emit_ws({"type": "ocr", "ts": utc_now_iso(), "status": "error"})
+        raise HTTPException(status_code=503, detail=f"OCR failed: {exc}") from exc
+    state.set_model_loaded("ocr", ocr_reader.loaded)
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    status = "done" if text else "empty"
+    spoken = bool(text and tts is not None and SPEECH_ENABLED)
+    if spoken:
+        _emit_ws({"type": "ocr", "ts": utc_now_iso(), "status": "speaking", "extracted_text": text})
+        tts.speak(text, priority=10, speed=TTS_SPEED)
+    result = {"id": None, "session_id": state.snapshot_health()["session_id"], "ts": utc_now_iso(), "extracted_text": text, "char_count": len(text), "duration_ms": duration_ms, "spoken": spoken, "status": status}
+    _emit_ws({"type": "ocr", **result})
+    if req.resume_walk:
+        state.set_mode("walk")
+        _emit_ws(state.snapshot_status())
     return result
 
 
