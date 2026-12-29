@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -20,12 +21,15 @@ from app.config import (
     PREVIEW_JPEG_QUALITY,
     PREVIEW_MAX_FPS,
     SPEECH_ENABLED,
+    STAIRS_WEIGHTS_PATH,
+    TEST_VIDEOS_DIR,
     TTS_SPEED,
     YOLO_WEIGHTS_PATH,
     utc_now_iso,
 )
 from app.cooldown import AlertCandidate, AlertCooldown
 from app.detector import Detection, ObstacleDetector
+from app.stairs import StairsDetector
 from app.state import AppState
 from app.tts import PiperTTSWorker
 from app.ws import ConnectionManager, encode_jpeg_b64
@@ -35,6 +39,7 @@ state = AppState()
 ws_manager = ConnectionManager()
 camera = WebcamCapture(index=CAMERA_INDEX)
 detector: ObstacleDetector | None = None
+stairs_detector: StairsDetector | None = None
 tts: PiperTTSWorker | None = None
 cooldown = AlertCooldown()
 
@@ -129,6 +134,8 @@ def _inference_loop(session_id: int | None) -> None:
                 imgsz=DEFAULT_IMGSZ,
                 conf_threshold=DEFAULT_CONF_THRESHOLD,
             )
+            if stairs_detector is not None and stairs_detector.loaded:
+                detections = detections + stairs_detector.detect(frame)
             dt = max(time.perf_counter() - t0, 1e-6)
             instant_fps = 1.0 / dt
             inf_fps = (
@@ -174,7 +181,7 @@ def _stop_pipeline() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global detector, tts, _loop
+    global detector, stairs_detector, tts, _loop
     _loop = asyncio.get_running_loop()
     try:
         detector = ObstacleDetector(YOLO_WEIGHTS_PATH)
@@ -184,6 +191,9 @@ async def lifespan(_app: FastAPI):
         detector = None
         state.set_model_loaded("obstacle", False)
         state.set_error(str(exc))
+
+    stairs_detector = StairsDetector(STAIRS_WEIGHTS_PATH)
+    state.set_model_loaded("stairs", stairs_detector.loaded)
 
     try:
         tts = PiperTTSWorker(PIPER_VOICE_PATH, enabled=SPEECH_ENABLED)
@@ -220,15 +230,24 @@ def health() -> dict:
     return state.snapshot_health()
 
 
+@app.get("/api/videos")
+def list_videos() -> dict:
+    TEST_VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
+    items = sorted(p.name for p in TEST_VIDEOS_DIR.iterdir() if p.suffix.lower() in {".mp4", ".avi", ".mov"})
+    return {"items": items}
+
+
 @app.post("/api/session/start")
 def start_session(payload: StartSessionRequest | None = None) -> dict:
     global _worker_thread
     req = payload or StartSessionRequest()
-    if req.source != "webcam":
-        raise HTTPException(
-            status_code=400,
-            detail="Only 'webcam' source is supported until Phase 3 (video_file)",
-        )
+    video_path = None
+    if req.source == "video_file":
+        if not req.video_name:
+            raise HTTPException(status_code=400, detail="video_name is required for video_file source")
+        video_path = (TEST_VIDEOS_DIR / Path(req.video_name).name).resolve()
+        if not video_path.is_file():
+            raise HTTPException(status_code=400, detail=f"Video not found in test_videos: {req.video_name}")
     if state.is_running():
         raise HTTPException(status_code=409, detail="Session is already running")
     if detector is None:
@@ -238,7 +257,7 @@ def start_session(payload: StartSessionRequest | None = None) -> dict:
         )
 
     try:
-        camera.start()
+        camera.start(video_path=video_path)
     except RuntimeError as exc:
         state.set_error(str(exc))
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -246,7 +265,7 @@ def start_session(payload: StartSessionRequest | None = None) -> dict:
     detector.reset_tracker()
     cooldown.reset()
     _worker_stop.clear()
-    session_info = state.start_session(source="webcam")
+    session_info = state.start_session(source=req.source, video_name=req.video_name if req.source == "video_file" else None)
     _worker_thread = threading.Thread(
         target=_inference_loop,
         args=(session_info["session_id"],),

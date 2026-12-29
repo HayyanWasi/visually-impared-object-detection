@@ -57,6 +57,9 @@ export default function App() {
   const [recentAlerts, setRecentAlerts] = useState<AlertMessage[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [source, setSource] = useState<"webcam" | "video_file">("webcam");
+  const [videos, setVideos] = useState<string[]>([]);
+  const [videoName, setVideoName] = useState("");
   const retryTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -124,6 +127,10 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    fetch(`${API_BASE}/api/videos`).then(r => r.json()).then(d => { setVideos(d.items ?? []); if (d.items?.[0]) setVideoName(d.items[0]); }).catch(() => {});
+  }, []);
+
   async function callControl(path: string, body?: object) {
     setBusy(true);
     setError(null);
@@ -162,11 +169,21 @@ export default function App() {
         <button
           type="button"
           className="btn-start"
-          onClick={() => callControl("/api/session/start", { source: "webcam" })}
+          onClick={() => callControl("/api/session/start", source === "video_file" ? { source, video_name: videoName } : { source })}
           disabled={busy || !wsConnected || running}
         >
-          Start Webcam
+          Start
         </button>
+        <select value={source} onChange={e => setSource(e.target.value as "webcam" | "video_file")} disabled={running}>
+          <option value="webcam">Webcam</option>
+          <option value="video_file">Backup Video</option>
+        </select>
+        {source === "video_file" && (
+          <select value={videoName} onChange={e => setVideoName(e.target.value)} disabled={running}>
+            {videos.length === 0 && <option value="">No videos in test_videos</option>}
+            {videos.map(v => <option key={v} value={v}>{v}</option>)}
+          </select>
+        )}
         <button
           type="button"
           className="btn-stop"
@@ -217,7 +234,7 @@ export default function App() {
           <p className="placeholder">
             {running
               ? "Waiting for first camera frame..."
-              : "Click “Start Webcam” to test YOLO11n + ByteTrack + Piper TTS."}
+              : "Click “Start” to test YOLO11n + ByteTrack + Piper TTS."}
           </p>
         )}
       </section>
