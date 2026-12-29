@@ -19,7 +19,7 @@ onnxruntime==1.32.0
 
 # Phase 3 — Stairs Warning (pending):
 #   (uses ultralytics / onnxruntime with local stairs weights in backend/models/)
-# Phase 4 — On-Demand Read Mode (pending):
-#   easyocr
+# Phase 4 — On-Demand Read Mode
+easyocr
 # Phase 5 — Database (pending):
 #   (Python stdlib sqlite3 — no extra package required)

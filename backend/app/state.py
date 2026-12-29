@@ -34,7 +34,7 @@ class AppState:
         with self._lock:
             return self._running
 
-    def start_session(self, source: CameraSource = "webcam") -> dict:
+    def start_session(self, source: CameraSource = "webcam", video_name: str | None = None) -> dict:
         with self._lock:
             session_id = self._next_session_id
             self._next_session_id += 1
@@ -49,7 +49,7 @@ class AppState:
                 "running": True,
                 "mode": "walk",
                 "source": source,
-                "video_name": None,
+                "video_name": video_name,
                 "started_at": utc_now_iso(),
             }
 
@@ -65,6 +65,14 @@ class AppState:
                 "mode": "idle",
                 "ended_at": utc_now_iso(),
             }
+
+    def set_mode(self, mode: Mode) -> None:
+        with self._lock:
+            self._mode = mode
+
+    def get_mode(self) -> Mode:
+        with self._lock:
+            return self._mode
 
     def set_fps(self, fps: float) -> None:
         with self._lock:

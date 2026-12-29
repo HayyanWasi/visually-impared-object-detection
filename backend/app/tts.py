@@ -1,4 +1,6 @@
 import io
+import shutil
+import subprocess
 import threading
 import wave
 from dataclasses import dataclass
@@ -97,8 +99,13 @@ class PiperTTSWorker:
                 continue
             try:
                 wav_bytes = self.synthesize_bytes(item.text, item.speed)
-                if winsound is not None and wav_bytes:
-                    # Finishes the current short phrase cleanly before next alert.
-                    winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+                if wav_bytes:
+                    if winsound is not None:
+                        winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+                    else:
+                        player = shutil.which("paplay") or shutil.which("aplay") or shutil.which("ffplay")
+                        if player:
+                            args = [player] + (["-nodisp", "-autoexit", "-loglevel", "quiet", "-"] if player.endswith("ffplay") else [])
+                            subprocess.run(args, input=wav_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             except Exception as exc:
                 print(f"[TTS] Playback error: {exc}")
