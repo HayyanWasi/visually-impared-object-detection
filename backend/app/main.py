@@ -27,6 +27,7 @@ from app.config import (
     YOLO_WEIGHTS_PATH,
     utc_now_iso,
 )
+from app import db
 from app.cooldown import AlertCandidate, AlertCooldown
 from app.detector import Detection, ObstacleDetector
 from app.ocr import OcrReader
@@ -43,6 +44,7 @@ detector: ObstacleDetector | None = None
 stairs_detector: StairsDetector | None = None
 tts: PiperTTSWorker | None = None
 ocr_reader = OcrReader()
+db_session_id: int | None = None
 cooldown = AlertCooldown()
 
 _loop: asyncio.AbstractEventLoop | None = None
@@ -104,11 +106,12 @@ def _apply_zones_and_alert(
     if tts is not None and SPEECH_ENABLED:
         tts.speak(winner.spoken_text, priority=winner.priority, speed=TTS_SPEED)
 
+    event_id = db.log_event(session_id, winner.source, winner.label, winner.zone, winner.spoken_text)
     _emit_ws(
         {
             "type": "alert",
             "ts": utc_now_iso(),
-            "id": None,  # SQLite persistence arrives in Phase 5
+            "id": event_id,
             "session_id": session_id,
             "source": winner.source,
             "label": winner.label,
@@ -194,6 +197,7 @@ def _stop_pipeline() -> None:
 async def lifespan(_app: FastAPI):
     global detector, stairs_detector, tts, _loop
     _loop = asyncio.get_running_loop()
+    db.init_db()
     try:
         detector = ObstacleDetector(YOLO_WEIGHTS_PATH)
         state.set_model_loaded("obstacle", True)
@@ -276,10 +280,13 @@ def start_session(payload: StartSessionRequest | None = None) -> dict:
     detector.reset_tracker()
     cooldown.reset()
     _worker_stop.clear()
+    global db_session_id
+    db_session_id = db.create_session(req.source, req.video_name if req.source == "video_file" else None, req.notes)
     session_info = state.start_session(source=req.source, video_name=req.video_name if req.source == "video_file" else None)
+    session_info["session_id"] = db_session_id
     _worker_thread = threading.Thread(
         target=_inference_loop,
-        args=(session_info["session_id"],),
+        args=(db_session_id,),
         name="inference-worker",
         daemon=True,
     )
@@ -293,7 +300,9 @@ def stop_session() -> dict:
     if not state.is_running():
         raise HTTPException(status_code=409, detail="No active session to stop")
     _stop_pipeline()
+    db.end_session(db_session_id)
     result = state.stop_session()
+    result["session_id"] = db_session_id
     _emit_ws(state.snapshot_status())
     return result
 
@@ -342,12 +351,41 @@ def ocr_read(payload: OcrReadRequest | None = None) -> dict:
     if spoken:
         _emit_ws({"type": "ocr", "ts": utc_now_iso(), "status": "speaking", "extracted_text": text})
         tts.speak(text, priority=10, speed=TTS_SPEED)
-    result = {"id": None, "session_id": state.snapshot_health()["session_id"], "ts": utc_now_iso(), "extracted_text": text, "char_count": len(text), "duration_ms": duration_ms, "spoken": spoken, "status": status}
+    ocr_id = db.log_ocr(db_session_id, text, duration_ms, spoken)
+    result = {"id": ocr_id, "session_id": db_session_id, "ts": utc_now_iso(), "extracted_text": text, "char_count": len(text), "duration_ms": duration_ms, "spoken": spoken, "status": status}
     _emit_ws({"type": "ocr", **result})
     if req.resume_walk:
         state.set_mode("walk")
         _emit_ws(state.snapshot_status())
     return result
+
+
+@app.get("/api/settings")
+def settings_get() -> dict:
+    return db.get_settings()
+
+
+@app.put("/api/settings")
+def settings_put(payload: dict) -> dict:
+    try:
+        return db.update_settings(payload)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions")
+def sessions_list(limit: int = 20) -> dict:
+    return {"items": db.list_rows("sessions", limit)}
+
+
+@app.get("/api/events")
+def events_list(session_id: int | None = None, limit: int = 50) -> dict:
+    return {"items": db.list_rows("event_logs", limit, session_id)}
+
+
+@app.get("/api/ocr/history")
+def ocr_history_list(session_id: int | None = None, limit: int = 50) -> dict:
+    return {"items": db.list_rows("ocr_history", limit, session_id)}
 
 
 @app.websocket("/ws/live")

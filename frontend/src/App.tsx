@@ -63,6 +63,7 @@ export default function App() {
   const [videoName, setVideoName] = useState("");
   const [ocrText, setOcrText] = useState("");
   const [ocrStatus, setOcrStatus] = useState("");
+  const [history, setHistory] = useState<{sessions:any[];events:any[];ocr:any[]}>({sessions:[],events:[],ocr:[]});
   const retryTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -136,6 +137,16 @@ export default function App() {
   useEffect(() => {
     fetch(`${API_BASE}/api/videos`).then(r => r.json()).then(d => { setVideos(d.items ?? []); if (d.items?.[0]) setVideoName(d.items[0]); }).catch(() => {});
   }, []);
+
+  async function loadHistory() {
+    const [a,b,c] = await Promise.all([
+      fetch(`${API_BASE}/api/sessions?limit=10`).then(r=>r.json()).catch(()=>({items:[]})),
+      fetch(`${API_BASE}/api/events?limit=20`).then(r=>r.json()).catch(()=>({items:[]})),
+      fetch(`${API_BASE}/api/ocr/history?limit=20`).then(r=>r.json()).catch(()=>({items:[]})),
+    ]);
+    setHistory({sessions:a.items??[],events:b.items??[],ocr:c.items??[]});
+  }
+  useEffect(()=>{ loadHistory(); },[]);
 
   async function callControl(path: string, body?: object) {
     setBusy(true);
@@ -291,6 +302,13 @@ export default function App() {
           )}
         </section>
       </div>
+      <section className="note">
+        <h2>History</h2>
+        <button type="button" onClick={loadHistory}>Refresh History</button>
+        <h3>Sessions</h3>{history.sessions.map((x:any)=><p key={x.id}>#{x.id} {x.source} {x.started_at} {x.ended_at ?? "running"}</p>)}
+        <h3>Spoken Alerts</h3>{history.events.map((x:any)=><p key={x.id}>{x.ts} {x.spoken_text}</p>)}
+        <h3>OCR Reads</h3>{history.ocr.map((x:any)=><p key={x.id}>{x.ts} {x.extracted_text || "(empty)"}</p>)}
+      </section>
     </main>
   );
 }
